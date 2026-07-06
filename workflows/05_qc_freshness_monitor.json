@@ -1,0 +1,169 @@
+{
+  "name": "05 QC Freshness Monitor",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [{ "field": "days", "daysInterval": 1, "triggerAtHour": 9 }]
+        }
+      },
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.3,
+      "position": [-560, 0],
+      "id": "qc-schedule",
+      "name": "Schedule Daily 09:00"
+    },
+    {
+      "parameters": {},
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [-560, 200],
+      "id": "qc-manual",
+      "name": "Manual Trigger"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.GOOGLE_APPS_SCRIPT_URL }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"action\": \"read\",\n  \"tab\": \"master_leads\"\n}",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [-320, 100],
+      "id": "qc-read-master",
+      "name": "Read master_leads"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.GOOGLE_APPS_SCRIPT_URL }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"action\": \"read\",\n  \"tab\": \"rejected_leads\"\n}",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [-320, 300],
+      "id": "qc-read-rejected",
+      "name": "Read rejected_leads"
+    },
+    {
+      "parameters": {
+        "mode": "chooseBranch",
+        "numberInputs": 2
+      },
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 3.2,
+      "position": [-160, 100],
+      "id": "qc-merge",
+      "name": "Wait For Both Reads"
+    },
+    {
+      "parameters": {
+        "jsCode": "const master = $('Read master_leads').first().json.rows || [];\nconst rejected = $('Read rejected_leads').first().json.rows || [];\nconst now = Date.now();\nconst day = 86400000;\n\nlet noPhone7d = 0;\nlet stale30d = 0;\nconst apnSet = new Set();\nlet dupApn = 0;\n\nfor (const row of master) {\n  const apn = String(row.apn || '').trim();\n  if (apn) {\n    if (apnSet.has(apn)) dupApn++;\n    apnSet.add(apn);\n  }\n  const phone = String(row.phone || '').trim();\n  const ingested = Date.parse(row.ingested_at || row.last_verified_at || '');\n  const verified = Date.parse(row.last_verified_at || '');\n  if (!phone && ingested && now - ingested > 7 * day) noPhone7d++;\n  if (verified && now - verified > 30 * day) stale30d++;\n}\n\nconst totalRaw = master.length + rejected.length;\nconst rejectRate = totalRaw ? Math.round((rejected.length / totalRaw) * 1000) / 10 : 0;\nconst today = new Date().toISOString().slice(0, 10);\n\nconst metrics = [\n  { metric: 'master_leads_total', value: master.length, action_needed: master.length < 50 ? 'Run ingest + clean workflows' : 'OK' },\n  { metric: 'leads_without_phone_7d', value: noPhone7d, action_needed: noPhone7d > 20 ? 'Export to PropStream for skip trace' : 'OK' },\n  { metric: 'duplicate_apn', value: dupApn, action_needed: dupApn > 0 ? 'Review dedup in WF-02' : 'OK' },\n  { metric: 'stale_records_30d', value: stale30d, action_needed: stale30d > 10 ? 'Re-verify owners via ArcGIS' : 'OK' },\n  { metric: 'reject_rate_pct', value: rejectRate, action_needed: rejectRate > 25 ? 'Tune AI prompt or ArcGIS filters' : 'OK' }\n];\n\nconst alert = metrics.some(m => m.action_needed !== 'OK');\n\nreturn metrics.map(m => ({\n  json: {\n    date: today,\n    metric: m.metric,\n    value: m.value,\n    action_needed: m.action_needed,\n    alert\n  }\n}));"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [80, 100],
+      "id": "qc-compute",
+      "name": "Compute QC Metrics"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.GOOGLE_APPS_SCRIPT_URL }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"action\": \"qc_append\",\n  \"date\": \"{{ $json.date }}\",\n  \"metric\": \"{{ $json.metric }}\",\n  \"value\": \"{{ $json.value }}\",\n  \"action_needed\": \"{{ $json.action_needed }}\"\n}",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [240, 100],
+      "id": "qc-write-dashboard",
+      "name": "Write qc_dashboard"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": { "caseSensitive": true, "leftValue": "", "typeValidation": "strict", "version": 2 },
+          "conditions": [
+            {
+              "leftValue": "={{ $json.alert }}",
+              "rightValue": true,
+              "operator": { "type": "boolean", "operation": "true" }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [480, 100],
+      "id": "qc-if-alert",
+      "name": "Needs Alert"
+    },
+    {
+      "parameters": {
+        "jsCode": "const items = $('Compute QC Metrics').all();\nconst lines = items.map(i => `${i.json.metric}: ${i.json.value} -> ${i.json.action_needed}`);\nreturn [{ json: { message: 'USA Lead Machine QC Alert\\n' + lines.join('\\n') } }];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [720, 0],
+      "id": "qc-build-msg",
+      "name": "Build Alert Message"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://api.telegram.org/bot{{ $env.TELEGRAM_BOT_TOKEN }}/sendMessage",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"chat_id\": \"{{ $env.TELEGRAM_CHAT_ID }}\",\n  \"text\": \"{{ $json.message }}\"\n}",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [960, 0],
+      "id": "qc-telegram",
+      "name": "Telegram Alert"
+    }
+  ],
+  "connections": {
+    "Schedule Daily 09:00": {
+      "main": [
+        [
+          { "node": "Read master_leads", "type": "main", "index": 0 },
+          { "node": "Read rejected_leads", "type": "main", "index": 0 }
+        ]
+      ]
+    },
+    "Manual Trigger": {
+      "main": [
+        [
+          { "node": "Read master_leads", "type": "main", "index": 0 },
+          { "node": "Read rejected_leads", "type": "main", "index": 0 }
+        ]
+      ]
+    },
+    "Read master_leads": { "main": [[{ "node": "Wait For Both Reads", "type": "main", "index": 0 }]] },
+    "Read rejected_leads": { "main": [[{ "node": "Wait For Both Reads", "type": "main", "index": 1 }]] },
+    "Wait For Both Reads": { "main": [[{ "node": "Compute QC Metrics", "type": "main", "index": 0 }]] },
+    "Compute QC Metrics": { "main": [[{ "node": "Write qc_dashboard", "type": "main", "index": 0 }]] },
+    "Write qc_dashboard": { "main": [[{ "node": "Needs Alert", "type": "main", "index": 0 }]] },
+    "Needs Alert": {
+      "main": [
+        [{ "node": "Build Alert Message", "type": "main", "index": 0 }],
+        []
+      ]
+    },
+    "Build Alert Message": { "main": [[{ "node": "Telegram Alert", "type": "main", "index": 0 }]] }
+  },
+  "settings": { "executionOrder": "v1" },
+  "tags": ["usa-lead-machine", "qc", "monitoring"]
+}

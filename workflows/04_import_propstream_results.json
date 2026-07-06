@@ -1,0 +1,105 @@
+{
+  "name": "04 Import PropStream Results",
+  "nodes": [
+    {
+      "parameters": {},
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [-560, 0],
+      "id": "import-manual",
+      "name": "Manual Trigger"
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "path",
+              "name": "import_path",
+              "value": "/data/templates/PropStream_Import.csv",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [-320, 0],
+      "id": "import-path",
+      "name": "Set Import Path"
+    },
+    {
+      "parameters": {
+        "operation": "read",
+        "fileSelector": "={{ $json.import_path }}",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.readWriteFile",
+      "typeVersion": 1,
+      "position": [-80, 0],
+      "id": "import-read-file",
+      "name": "Read PropStream CSV"
+    },
+    {
+      "parameters": {
+        "options": { "headerRow": true }
+      },
+      "type": "n8n-nodes-base.extractFromFile",
+      "typeVersion": 1,
+      "position": [160, 0],
+      "id": "import-parse-csv",
+      "name": "Parse CSV"
+    },
+    {
+      "parameters": {
+        "jsCode": "const batchId = 'ps_import_' + new Date().toISOString().slice(0, 10).replace(/-/g, '');\nconst now = new Date().toISOString();\n\nfunction pick(row, keys) {\n  for (const k of keys) {\n    if (row[k] !== undefined && row[k] !== '') return String(row[k]).trim();\n  }\n  return '';\n}\n\nreturn $input.all().map(item => {\n  const r = item.json;\n  const apn = pick(r, ['APN', 'apn', 'Parcel Number', 'Parcel #', 'Parcel']);\n  const owner = pick(r, ['Owner Name', 'Owner', 'owner_name', 'OwnerName']);\n  const phone = pick(r, ['Phone', 'Phone 1', 'Mobile', 'phone', 'Primary Phone']);\n  const email = pick(r, ['Email', 'email', 'E-mail']);\n  const address = pick(r, ['Property Address', 'Address', 'property_address', 'Situs Address']);\n  const city = pick(r, ['City', 'city']);\n  const state = pick(r, ['State', 'state']) || 'AZ';\n  const zip = pick(r, ['Zip', 'ZIP', 'zip', 'Zip Code']);\n\n  return {\n    json: {\n      lead_id: apn ? `maricopa_${apn.replace(/-/g, '')}` : `propstream_${Math.random().toString(36).slice(2, 10)}`,\n      source: 'propstream_import',\n      owner_name: owner,\n      clean_owner_name: owner,\n      mailing_address: pick(r, ['Mailing Address', 'mailing_address']),\n      property_address: address,\n      city,\n      state: state.toUpperCase().slice(0, 2),\n      zip,\n      apn,\n      property_type: pick(r, ['Property Type', 'property_type']) || 'Unknown',\n      property_type_normalized: pick(r, ['Property Type', 'property_type']) || 'Unknown',\n      assessed_value: null,\n      distress_signal: pick(r, ['Distress', 'Tags', 'Lists']),\n      phone,\n      email,\n      lead_score: null,\n      status: 'ready',\n      is_valid_lead: true,\n      propstream_batch_id: batchId,\n      last_verified_at: now,\n      notes: 'imported_from_propstream',\n      ingested_at: now,\n      reject_reason: ''\n    }\n  };\n}).filter(i => i.json.apn || i.json.owner_name);"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [400, 0],
+      "id": "import-map",
+      "name": "Map PropStream to Schema"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.GOOGLE_APPS_SCRIPT_URL }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"action\": \"upsert\",\n  \"tab\": \"master_leads\",\n  \"rows\": {{ JSON.stringify($input.all().map(i => i.json)) }}\n}",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [640, 0],
+      "id": "import-upsert",
+      "name": "Upsert master_leads"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://api.telegram.org/bot{{ $env.TELEGRAM_BOT_TOKEN }}/sendMessage",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"chat_id\": \"{{ $env.TELEGRAM_CHAT_ID }}\",\n  \"text\": \"PropStream import done\\nCreated: {{ $json.created || 0 }}\\nUpdated: {{ $json.updated || 0 }}\\nTab: master_leads\"\n}",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [880, 0],
+      "id": "import-telegram",
+      "name": "Telegram Summary"
+    }
+  ],
+  "connections": {
+    "Manual Trigger": { "main": [[{ "node": "Set Import Path", "type": "main", "index": 0 }]] },
+    "Set Import Path": { "main": [[{ "node": "Read PropStream CSV", "type": "main", "index": 0 }]] },
+    "Read PropStream CSV": { "main": [[{ "node": "Parse CSV", "type": "main", "index": 0 }]] },
+    "Parse CSV": { "main": [[{ "node": "Map PropStream to Schema", "type": "main", "index": 0 }]] },
+    "Map PropStream to Schema": { "main": [[{ "node": "Upsert master_leads", "type": "main", "index": 0 }]] },
+    "Upsert master_leads": { "main": [[{ "node": "Telegram Summary", "type": "main", "index": 0 }]] }
+  },
+  "settings": { "executionOrder": "v1" },
+  "tags": ["usa-lead-machine", "propstream", "import", "crm"]
+}

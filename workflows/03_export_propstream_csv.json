@@ -1,0 +1,84 @@
+{
+  "name": "03 Export PropStream CSV",
+  "nodes": [
+    {
+      "parameters": {},
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [-400, 0],
+      "id": "export-manual",
+      "name": "Manual Trigger"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.GOOGLE_APPS_SCRIPT_URL }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"action\": \"read\",\n  \"tab\": \"clean_leads\",\n  \"status\": \"clean\"\n}",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [-160, 0],
+      "id": "export-read",
+      "name": "Read clean_leads"
+    },
+    {
+      "parameters": {
+        "jsCode": "const resp = $input.first().json;\nconst rows = (resp.rows || []).filter(r => !String(r.phone || '').trim());\nif (!rows.length) {\n  throw new Error('No clean leads without phone ready for PropStream export');\n}\n\nconst batchId = 'ps_' + new Date().toISOString().slice(0, 10).replace(/-/g, '');\n\nreturn rows.map(r => ({\n  json: {\n    'Owner Name': r.clean_owner_name || r.owner_name,\n    'Property Address': r.property_address,\n    'City': r.city,\n    'State': r.state || 'AZ',\n    'Zip': r.zip,\n    'APN': r.apn,\n    propstream_batch_id: batchId,\n    lead_id: r.lead_id\n  }\n}));"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [80, 0],
+      "id": "export-format",
+      "name": "Format PropStream Rows"
+    },
+    {
+      "parameters": {
+        "jsCode": "const items = $input.all();\nconst headers = ['Owner Name', 'Property Address', 'City', 'State', 'Zip', 'APN'];\nconst escape = v => {\n  const s = String(v ?? '');\n  return s.includes(',') || s.includes('\"') ? '\"' + s.replace(/\"/g, '\"\"') + '\"' : s;\n};\nconst lines = [headers.join(',')];\nfor (const item of items) {\n  lines.push(headers.map(h => escape(item.json[h])).join(','));\n}\nconst batchId = items[0]?.json?.propstream_batch_id || 'ps_export';\nconst binary = Buffer.from(lines.join('\\n'), 'utf8');\nreturn [{\n  json: {\n    count: items.length,\n    batch_id: batchId,\n    filename: `PropStream_Export_${batchId}.csv`\n  },\n  binary: {\n    data: {\n      data: binary.toString('base64'),\n      mimeType: 'text/csv',\n      fileName: `PropStream_Export_${batchId}.csv`\n    }\n  }\n}];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [320, 0],
+      "id": "export-csv",
+      "name": "Build CSV File"
+    },
+    {
+      "parameters": {
+        "operation": "write",
+        "fileName": "=/data/templates/{{ $json.filename }}",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.readWriteFile",
+      "typeVersion": 1,
+      "position": [560, 0],
+      "id": "export-save",
+      "name": "Save CSV to templates"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://api.telegram.org/bot{{ $env.TELEGRAM_BOT_TOKEN }}/sendMessage",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"chat_id\": \"{{ $env.TELEGRAM_CHAT_ID }}\",\n  \"text\": \"PropStream CSV ready: {{ $('Build CSV File').item.json.count }} records\\nFile: {{ $('Build CSV File').item.json.filename }}\\n\\nNext: Import in PropStream -> Filter -> Skip Trace -> Export CSV -> run WF-04\"\n}",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [800, 0],
+      "id": "export-telegram",
+      "name": "Telegram Notify"
+    }
+  ],
+  "connections": {
+    "Manual Trigger": { "main": [[{ "node": "Read clean_leads", "type": "main", "index": 0 }]] },
+    "Read clean_leads": { "main": [[{ "node": "Format PropStream Rows", "type": "main", "index": 0 }]] },
+    "Format PropStream Rows": { "main": [[{ "node": "Build CSV File", "type": "main", "index": 0 }]] },
+    "Build CSV File": { "main": [[{ "node": "Save CSV to templates", "type": "main", "index": 0 }]] },
+    "Save CSV to templates": { "main": [[{ "node": "Telegram Notify", "type": "main", "index": 0 }]] }
+  },
+  "settings": { "executionOrder": "v1" },
+  "tags": ["usa-lead-machine", "propstream", "export"]
+}

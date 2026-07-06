@@ -1,0 +1,9 @@
+FROM python:3.12-alpine AS py
+COPY python/requirements.txt /tmp/requirements.txt
+RUN pip install --no-cache-dir -r /tmp/requirements.txt
+
+FROM docker.n8n.io/n8nio/n8n:latest
+USER root
+COPY --from=py /usr/local /usr/local
+ENV PATH="/usr/local/bin:${PATH}"
+USER node

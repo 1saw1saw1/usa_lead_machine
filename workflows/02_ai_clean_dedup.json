@@ -1,0 +1,259 @@
+{
+  "name": "02 AI Clean and Dedup",
+  "nodes": [
+    {
+      "parameters": {},
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [-960, 0],
+      "id": "clean-manual",
+      "name": "Manual Trigger"
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [{ "field": "days", "daysInterval": 1, "triggerAtHour": 7 }]
+        }
+      },
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.3,
+      "position": [-960, 200],
+      "id": "clean-schedule",
+      "name": "Schedule Daily 07:00"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.GOOGLE_APPS_SCRIPT_URL }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"action\": \"read\",\n  \"tab\": \"raw_ingest\",\n  \"status\": \"raw\"\n}",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [-720, 100],
+      "id": "clean-read-raw",
+      "name": "Read raw_ingest",
+      "executeOnce": true
+    },
+    {
+      "parameters": {
+        "jsCode": "const resp = $input.first().json;\nif (resp.ok === false) {\n  const err = resp.error || 'unknown';\n  if (err === 'No rows provided') {\n    throw new Error('Apps Script read failed: No rows provided — redeploy google_apps_script.gs');\n  }\n  throw new Error('Apps Script read failed: ' + err);\n}\nconst rows = resp.rows || [];\nif (!rows.length) {\n  throw new Error('No raw leads with status=raw in raw_ingest. Check Sheet tab or re-run WF-01.');\n}\n\nconst ALLOWED_ZIPS = new Set(\n  ($env.PARSER_ZIP_CODES || '85004,85006,85008')\n    .split(',')\n    .map(z => z.trim().slice(0, 5))\n    .filter(Boolean)\n);\nconst MIN_ASSESSED = 25000;\nconst MAX_ASSESSED = 750000;\n\nconst INSTITUTIONAL_PATTERNS = [\n  /CITY\\s+OF|COUNTY\\s+OF|STATE\\s+OF|UNITED\\s+STATES|U\\.S\\.|\\bUSA\\b/i,\n  /SCHOOL\\s+DIST|UNIVERSITY|COLLEGE|CHURCH|DIOCESE|PARISH/i,\n  /HOUSING\\s+AUTH|REDEVELOPMENT|\\bAUTHORITY\\b|COMMISSION|DEPARTMENT/i,\n  /\\bHUD\\b|\\bFHA\\b|\\bVA\\b/i,\n  /\\bBANK\\b|MORTGAGE|LENDING|CREDIT\\s+UNION|FANNIE|FREDDIE/i,\n  /\\bAPS\\b|SALT\\s+RIVER|UTILITY|ELECTRIC|WATER\\s+DIST/i\n];\n\nconst PLACEHOLDER_PATTERNS = [\n  /^UNKNOWN$/i, /CURRENT\\s+OWNER/i, /^VACANT$/i, /^NONE$/i, /^TBD$/i,\n  /^N\\/A$/i, /NOT\\s+AVAILABLE/i, /GENERAL\\s+PUBLIC/i, /TAX\\s+PAYER/i,\n  /PROPERTY\\s+OWNER/i\n];\n\nconst REJECT_PROPERTY_TYPES = new Set(['land', 'vacant', 'commercial', 'industrial', 'multi', 'unknown']);\n\nfunction cleanZip(z) {\n  const s = String(z || '').trim();\n  const m = s.match(/\\d{5}/);\n  return m ? m[0] : '';\n}\n\nfunction matchesAny(text, patterns) {\n  return patterns.some(p => p.test(text));\n}\n\nfunction tier1OwnerQuality(upper) {\n  const out = [];\n  if (/FAMILY\\s+TR\\b/.test(upper)) return out;\n  if (/^ESTATE\\s+ESTATE$/.test(upper)) out.push('owner_suspicious_name');\n  if (/^TRUST\\s+ESTATE$/.test(upper)) out.push('owner_trust_generic');\n  if (/^(HOLDINGS|INVESTMENTS|PROPERTIES|TRUST)\\s+ESTATE$/.test(upper)) out.push('owner_generic_entity');\n  if (/\\bLLC\\b/.test(upper) && /^(TRUST|PROPERTIES|HOLDINGS|INVESTMENTS)/.test(upper) && !/FAMILY\\s+TR/.test(upper)) {\n    out.push('owner_llc_corporate');\n  }\n  const GENERIC = new Set(['HOLDINGS', 'INVESTMENTS', 'PROPERTIES', 'ESTATE', 'TRUST', 'LLC', 'INC', 'CORP']);\n  const words = upper.split(/\\s+/).filter(Boolean);\n  if (words.length >= 2 && words.every(w => GENERIC.has(w)) && !out.length) {\n    out.push('owner_generic_entity');\n  }\n  return out;\n}\n\nfunction tier1Reject(owner, property, apn, state, zip, assessed, propType) {\n  const reject = [];\n  if (!owner) reject.push('missing_owner');\n  if (!apn) reject.push('missing_apn');\n  if (!property) reject.push('missing_address');\n  if (state !== 'AZ') reject.push('wrong_state');\n  if (!zip || zip.length !== 5) reject.push('invalid_zip');\n  else if (!ALLOWED_ZIPS.has(zip)) reject.push('zip_out_of_market');\n  const pt = String(propType || '').trim();\n  if (!pt) reject.push('missing_property_type');\n  else if (REJECT_PROPERTY_TYPES.has(pt.toLowerCase())) reject.push('property_type_not_sfr');\n  else if (pt.toUpperCase() !== 'SFR') reject.push('property_type_not_sfr');\n  const val = assessed === null || assessed === undefined || assessed === '' ? NaN : Number(assessed);\n  if (Number.isNaN(val) || val <= 0) reject.push('missing_assessed_value');\n  else if (val < MIN_ASSESSED) reject.push('assessed_value_too_low');\n  else if (val > MAX_ASSESSED) reject.push('assessed_value_too_high');\n  if (owner) {\n    const upper = owner.toUpperCase();\n    if (matchesAny(upper, INSTITUTIONAL_PATTERNS)) {\n      if (/BANK|MORTGAGE|LENDING|FANNIE|FREDDIE|CREDIT\\s+UNION/i.test(upper)) reject.push('owner_institutional');\n      else if (/APS|SALT\\s+RIVER|UTILITY|ELECTRIC|WATER\\s+DIST/i.test(upper)) reject.push('owner_utility');\n      else reject.push('owner_government');\n    } else if (matchesAny(upper, PLACEHOLDER_PATTERNS)) {\n      reject.push('invalid_owner_name');\n    } else {\n      tier1OwnerQuality(upper).forEach(r => reject.push(r));\n    }\n  }\n  return reject;\n}\n\nconst now = new Date().toISOString();\n\nreturn rows.map(row => {\n  const owner = String(row.owner_name || '').trim().replace(/\\s+/g, ' ');\n  const property = String(row.property_address || '').trim();\n  const apn = String(row.apn || '').trim();\n  const state = String(row.state || 'AZ').trim().toUpperCase().slice(0, 2) || 'AZ';\n  const zip = cleanZip(row.zip);\n  const reject = tier1Reject(owner, property, apn, state, zip, row.assessed_value, row.property_type);\n  const ruleValid = reject.length === 0;\n  return {\n    json: {\n      ...row,\n      owner_name: owner,\n      property_address: property,\n      apn,\n      state,\n      zip,\n      rule_reject: reject,\n      rule_valid: ruleValid,\n      is_valid_lead: ruleValid,\n      status: ruleValid ? 'pending_groq' : 'rejected',\n      reject_reason: ruleValid ? '' : reject.join('|'),\n      last_verified_at: now\n    }\n  };\n});"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [-480, 100],
+      "id": "clean-rules",
+      "name": "Rule Based Clean"
+    },
+    {
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": { "caseSensitive": true, "leftValue": "", "typeValidation": "strict", "version": 2 },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.rule_valid }}",
+                    "rightValue": true,
+                    "operator": { "type": "boolean", "operation": "equals" }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "pass"
+            },
+            {
+              "conditions": {
+                "options": { "caseSensitive": true, "leftValue": "", "typeValidation": "strict", "version": 2 },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.rule_valid }}",
+                    "rightValue": false,
+                    "operator": { "type": "boolean", "operation": "equals" }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "rejected"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [-240, 100],
+      "id": "clean-rule-switch",
+      "name": "Route Rule Tier1"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.GOOGLE_APPS_SCRIPT_URL }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"action\": \"append\",\n  \"tab\": \"rejected_leads\",\n  \"rows\": {{ JSON.stringify($input.all().map(i => i.json)) }}\n}",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [0, 280],
+      "id": "clean-write-rule-rejected",
+      "name": "Append rule rejected",
+      "executeOnce": true
+    },
+    {
+      "parameters": {
+        "batchSize": 1,
+        "options": {}
+      },
+      "type": "n8n-nodes-base.splitInBatches",
+      "typeVersion": 3,
+      "position": [0, 100],
+      "id": "clean-split",
+      "name": "Split In Batches"
+    },
+    {
+      "parameters": {
+        "jsCode": "const lead = $input.item.json;\nconst apiKey = $env.GROQ_API_KEY;\n\nfunction fallbackOutput(reason) {\n  return {\n    is_valid_lead: true,\n    property_type_normalized: String(lead.property_type || 'Unknown'),\n    clean_owner_name: String(lead.owner_name || '').trim().toUpperCase(),\n    reject_reason: reason || ''\n  };\n}\n\nif (!apiKey) {\n  return [{ json: { ...lead, output: fallbackOutput(''), groq_skipped: 'no_api_key' } }];\n}\n\nconst prompt = [\n  'Validate this US property lead from Maricopa County public records.',\n  `Owner: ${lead.owner_name}`,\n  `Address: ${lead.property_address}, ${lead.city}, ${lead.state} ${lead.zip}`,\n  `APN: ${lead.apn}`,\n  `Property type hint: ${lead.property_type}`,\n  `Assessed value: ${lead.assessed_value}`,\n  'Mark government-only entities or clearly invalid records as is_valid_lead=false. LLC/trust owners are valid.',\n  'Return JSON only with keys: is_valid_lead (boolean), property_type_normalized (string), clean_owner_name (string), reject_reason (string, use empty string when valid).'\n].join('\\n');\n\nlet rawContent = '';\nlet parseError = '';\nlet ai = fallbackOutput('');\n\ntry {\n  const resp = await this.helpers.httpRequest({\n    method: 'POST',\n    url: 'https://api.groq.com/openai/v1/chat/completions',\n    headers: {\n      Authorization: `Bearer ${apiKey}`,\n      'Content-Type': 'application/json'\n    },\n    body: {\n      model: 'llama-3.1-8b-instant',\n      messages: [\n        { role: 'system', content: 'Return valid JSON only. is_valid_lead must be boolean true or false. reject_reason must always be a string.' },\n        { role: 'user', content: prompt }\n      ],\n      temperature: 0,\n      response_format: { type: 'json_object' }\n    },\n    json: true,\n    timeout: 60000\n  });\n\n  rawContent = resp?.choices?.[0]?.message?.content || '';\n  const parsed = typeof rawContent === 'string' ? JSON.parse(rawContent) : rawContent;\n\n  let valid = parsed.is_valid_lead;\n  if (typeof valid === 'string') valid = valid.toLowerCase() === 'true';\n  if (valid === undefined || valid === null) valid = true;\n\n  ai = {\n    is_valid_lead: Boolean(valid),\n    property_type_normalized: String(parsed.property_type_normalized || lead.property_type || 'Unknown'),\n    clean_owner_name: String(parsed.clean_owner_name || lead.owner_name || '').trim().toUpperCase(),\n    reject_reason: parsed.reject_reason == null ? '' : String(parsed.reject_reason)\n  };\n} catch (e) {\n  parseError = e.message || String(e);\n  ai = fallbackOutput('groq_error_fallback');\n}\n\nreturn [{ json: { ...lead, output: ai, groq_parse_error: parseError } }];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [240, 0],
+      "id": "clean-ai",
+      "name": "Groq Validate Lead"
+    },
+    {
+      "parameters": {
+        "amount": 3,
+        "unit": "seconds"
+      },
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [480, 0],
+      "id": "clean-wait",
+      "name": "Wait 3s",
+      "webhookId": "usa-lead-clean-wait"
+    },
+    {
+      "parameters": {
+        "jsCode": "const items = $input.all();\nconst seenApn = new Set();\nconst seenKey = new Set();\nconst out = [];\n\nfor (const item of items) {\n  const base = item.json;\n  const ai = base.output || {};\n  const apn = String(base.apn || '').trim();\n  const key = (String(ai.clean_owner_name || base.owner_name) + '|' + String(base.property_address)).toUpperCase();\n\n  if (seenApn.has(apn)) continue;\n  if (seenKey.has(key)) continue;\n  seenApn.add(apn);\n  seenKey.add(key);\n\n  const isValid = ai.is_valid_lead !== false;\n  const now = new Date().toISOString();\n\n  out.push({\n    json: {\n      ...base,\n      is_valid_lead: isValid,\n      clean_owner_name: ai.clean_owner_name || base.owner_name,\n      property_type_normalized: ai.property_type_normalized || base.property_type || 'Unknown',\n      reject_reason: isValid ? '' : (ai.reject_reason || 'ai_rejected'),\n      status: isValid ? 'clean' : 'rejected',\n      last_verified_at: now\n    }\n  });\n}\n\nreturn out;"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [480, 200],
+      "id": "clean-dedup",
+      "name": "Dedup by APN"
+    },
+    {
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": { "caseSensitive": true, "leftValue": "", "typeValidation": "strict", "version": 2 },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.status }}",
+                    "rightValue": "clean",
+                    "operator": { "type": "string", "operation": "equals" }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "clean"
+            },
+            {
+              "conditions": {
+                "options": { "caseSensitive": true, "leftValue": "", "typeValidation": "strict", "version": 2 },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.status }}",
+                    "rightValue": "rejected",
+                    "operator": { "type": "string", "operation": "equals" }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "rejected"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [720, 200],
+      "id": "clean-switch",
+      "name": "Route Valid Invalid"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.GOOGLE_APPS_SCRIPT_URL }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"action\": \"append\",\n  \"tab\": \"clean_leads\",\n  \"rows\": {{ JSON.stringify($input.all().map(i => i.json)) }}\n}",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [960, 100],
+      "id": "clean-write-clean",
+      "name": "Append clean_leads",
+      "executeOnce": true
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.GOOGLE_APPS_SCRIPT_URL }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"action\": \"append\",\n  \"tab\": \"rejected_leads\",\n  \"rows\": {{ JSON.stringify($input.all().map(i => i.json)) }}\n}",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [960, 300],
+      "id": "clean-write-rejected",
+      "name": "Append ai rejected",
+      "executeOnce": true
+    }
+  ],
+  "connections": {
+    "Manual Trigger": { "main": [[{ "node": "Read raw_ingest", "type": "main", "index": 0 }]] },
+    "Schedule Daily 07:00": { "main": [[{ "node": "Read raw_ingest", "type": "main", "index": 0 }]] },
+    "Read raw_ingest": { "main": [[{ "node": "Rule Based Clean", "type": "main", "index": 0 }]] },
+    "Rule Based Clean": { "main": [[{ "node": "Route Rule Tier1", "type": "main", "index": 0 }]] },
+    "Route Rule Tier1": {
+      "main": [
+        [{ "node": "Split In Batches", "type": "main", "index": 0 }],
+        [{ "node": "Append rule rejected", "type": "main", "index": 0 }]
+      ]
+    },
+    "Split In Batches": {
+      "main": [
+        [{ "node": "Groq Validate Lead", "type": "main", "index": 0 }],
+        [{ "node": "Dedup by APN", "type": "main", "index": 0 }]
+      ]
+    },
+    "Groq Validate Lead": { "main": [[{ "node": "Wait 3s", "type": "main", "index": 0 }]] },
+    "Wait 3s": { "main": [[{ "node": "Split In Batches", "type": "main", "index": 0 }]] },
+    "Dedup by APN": { "main": [[{ "node": "Route Valid Invalid", "type": "main", "index": 0 }]] },
+    "Route Valid Invalid": {
+      "main": [
+        [{ "node": "Append clean_leads", "type": "main", "index": 0 }],
+        [{ "node": "Append ai rejected", "type": "main", "index": 0 }]
+      ]
+    }
+  },
+  "settings": { "executionOrder": "v1" },
+  "tags": ["usa-lead-machine", "clean", "groq", "dedup", "tier1"]
+}

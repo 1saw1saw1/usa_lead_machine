@@ -1,0 +1,45 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "USALeadRecord",
+  "description": "Normalized lead record for USA Lead Machine pipeline",
+  "type": "object",
+  "required": ["lead_id", "source", "owner_name", "property_address", "city", "state", "zip", "apn", "status"],
+  "properties": {
+    "lead_id": {
+      "type": "string",
+      "description": "Unique ID: source_apn or UUID"
+    },
+    "source": {
+      "type": "string",
+      "enum": ["maricopa_arcgis", "maricopa_assessor", "propstream_import", "manual"]
+    },
+    "owner_name": { "type": "string" },
+    "mailing_address": { "type": "string" },
+    "property_address": { "type": "string" },
+    "city": { "type": "string" },
+    "state": { "type": "string", "pattern": "^[A-Z]{2}$" },
+    "zip": { "type": "string" },
+    "apn": { "type": "string" },
+    "property_type": {
+      "type": "string",
+      "enum": ["SFR", "Multi", "Vacant", "Land", "Commercial", "Unknown", ""]
+    },
+    "assessed_value": { "type": ["number", "null"] },
+    "distress_signal": { "type": "string" },
+    "phone": { "type": "string" },
+    "email": { "type": "string" },
+    "lead_score": { "type": ["number", "null"] },
+    "status": {
+      "type": "string",
+      "enum": ["raw", "clean", "rejected", "needs_skip_trace", "ready", "stale"]
+    },
+    "propstream_batch_id": { "type": "string" },
+    "last_verified_at": { "type": "string", "format": "date-time" },
+    "notes": { "type": "string" },
+    "ingested_at": { "type": "string", "format": "date-time" },
+    "reject_reason": { "type": "string" },
+    "is_valid_lead": { "type": "boolean" },
+    "clean_owner_name": { "type": "string" },
+    "property_type_normalized": { "type": "string" }
+  }
+}
