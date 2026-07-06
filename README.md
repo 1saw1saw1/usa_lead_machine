@@ -55,7 +55,7 @@ flowchart LR
 ### 1. Clone and configure
 
 ```powershell
-git clone https://github.com/YOUR_USER/usa_lead_machine.git
+git clone https://github.com/1saw1saw1/usa_lead_machine.git
 cd usa_lead_machine
 copy .env.example .env
 ```
